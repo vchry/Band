@@ -108,6 +108,22 @@ export class CandleService {
     throw new Error('Angel One candle rate limit exceeded');
   }
 
+  getCachedOnly(params: {
+    token: string;
+    exchange: string;
+    interval: string;
+    fromMs: number;
+    toMs: number;
+  }): CandleRow[] {
+    const cappedTo = Math.min(params.toMs, Date.now());
+    return normalizeCandles(
+      getCachedCandles(this.db, params.token, params.exchange, params.interval, params.fromMs, cappedTo),
+      params.exchange,
+      Date.now(),
+      params.interval
+    );
+  }
+
   async getCandles(params: {
     token: string;
     exchange: string;

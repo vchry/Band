@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Eye, EyeOff, Pencil, Settings, SlidersHorizontal, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Eye, EyeOff, Loader2, Pencil, Settings, SlidersHorizontal, X } from 'lucide-react';
 import { TopTickerStrip } from './components/TopTickerStrip';
 import { DrawingToolbar } from './components/DrawingToolbar';
 import { BottomBar, type AxisMode, type RangeKey } from './components/BottomBar';
 import { RightSidebar } from './components/RightSidebar';
 import { SymbolSearch } from './components/SymbolSearch';
+import { ToastStack, type ToastItem } from './components/Toast';
+import { Tooltip } from './components/Tooltip';
 import {
   ChartPane,
   type ChartMeta,
@@ -48,11 +50,16 @@ function loadIndicatorPrefs(): IndicatorPrefs {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_INDICATORS;
-    const parsed = JSON.parse(raw) as Partial<IndicatorPrefs>;
-    return { ...DEFAULT_INDICATORS, ...parsed };
+    return { ...DEFAULT_INDICATORS, ...(JSON.parse(raw) as Partial<IndicatorPrefs>) };
   } catch {
     return DEFAULT_INDICATORS;
   }
+}
+
+function formatTimeIst(d: Date): string {
+  const ist = new Date(d.getTime() + 5.5 * 3600 * 1000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(ist.getUTCHours())}:${pad(ist.getUTCMinutes())}:${pad(ist.getUTCSeconds())}`;
 }
 
 export default function App() {
@@ -60,14 +67,19 @@ export default function App() {
 
   const [symbol, setSymbol] = useState<SymbolSelection>(DEFAULT_SYMBOL);
   const [timeframe, setTimeframe] = useState<TimeframeKey>('1h');
-  const [meta, setMeta] = useState<ChartMeta>({ marketOpen: true, hasVolume: true, volumeSource: null });
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [meta, setMeta] = useState<ChartMeta>({ marketOpen: true, hasVolume: true, volumeSource: null, lastUpdatedAt: null });
   const [ohlc, setOhlc] = useState<OhlcReadout | null>(null);
   const [legendOpen, setLegendOpen] = useState(true);
   const [indicatorsOpen, setIndicatorsOpen] = useState(false);
   const [indicators, setIndicators] = useState<IndicatorPrefs>(loadIndicatorPrefs);
+  const [indBusy, setIndBusy] = useState(false);
   const [editingInd, setEditingInd] = useState<IndicatorId | null>(null);
   const [paramDraft, setParamDraft] = useState('');
+
+  const [healthState, setHealthState] = useState<'connecting' | 'auth_wait' | 'ok' | 'down'>('connecting');
+  const [bootStatus, setBootStatus] = useState('Connecting to server');
+  const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const [activeTool, setActiveTool] = useState<string | null>(null);
   const [magnet, setMagnet] = useState(false);
@@ -76,6 +88,45 @@ export default function App() {
   const [hidden, setHidden] = useState(false);
   const [activeRange, setActiveRange] = useState<RangeKey | null>(null);
   const [axisMode, setAxisMode] = useState<AxisMode>('normal');
+
+  const addToast = useCallback((message: string, tone: 'error' | 'info' = 'info') => {
+    const id = `${Date.now()}-${Math.random()}`;
+    setToasts((prev) => [...prev, { id, message, tone }]);
+    setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), 4000);
+  }, []);
+
+  // Poll /api/health every 5s for backend & Angel One session status
+  useEffect(() => {
+    let active = true;
+    const check = () => {
+      fetch('/api/health')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d: { auth?: { loggedIn?: boolean; status?: string } } | null) => {
+          if (!active) return;
+          if (!d) {
+            setHealthState('down');
+            setBootStatus('Connecting to server');
+          } else if (!d.auth?.loggedIn) {
+            setHealthState('auth_wait');
+            setBootStatus('Logging in to Angel One');
+          } else {
+            setHealthState('ok');
+            setBootStatus('Loading candles');
+          }
+        })
+        .catch(() => {
+          if (!active) return;
+          setHealthState('down');
+          setBootStatus('Connecting to server');
+        });
+    };
+    check();
+    const id = setInterval(check, 5000);
+    return () => {
+      active = false;
+      clearInterval(id);
+    };
+  }, []);
 
   useEffect(() => {
     try {
@@ -88,13 +139,25 @@ export default function App() {
   const handleSelectSymbol = useCallback((s: SymbolSelection) => setSymbol(s), []);
   const handleOhlcChange = useCallback((v: OhlcReadout) => setOhlc(v), []);
   const handleMetaChange = useCallback((m: ChartMeta) => setMeta(m), []);
-  const handleError = useCallback((msg: string | null) => setErrorMsg(msg), []);
+
+  const withIndicatorSpinner = (fn: () => void) => {
+    const t = setTimeout(() => setIndBusy(true), 200);
+    fn();
+    requestAnimationFrame(() => {
+      clearTimeout(t);
+      setIndBusy(false);
+    });
+  };
 
   const toggleEnabled = (id: IndicatorId) =>
-    setIndicators((prev) => ({ ...prev, [id]: { ...prev[id], enabled: !prev[id].enabled } }));
+    withIndicatorSpinner(() =>
+      setIndicators((prev) => ({ ...prev, [id]: { ...prev[id], enabled: !prev[id].enabled } }))
+    );
 
   const toggleVisible = (id: IndicatorId) =>
-    setIndicators((prev) => ({ ...prev, [id]: { ...prev[id], visible: !prev[id].visible } }));
+    withIndicatorSpinner(() =>
+      setIndicators((prev) => ({ ...prev, [id]: { ...prev[id], visible: !prev[id].visible } }))
+    );
 
   const openSettings = (id: IndicatorId) => {
     setEditingInd(id);
@@ -107,13 +170,33 @@ export default function App() {
       .map((s) => Number(s.trim()))
       .filter((n) => Number.isFinite(n) && n > 0);
     if (nums.length > 0) {
-      setIndicators((prev) => ({ ...prev, [id]: { ...prev[id], params: nums } }));
+      withIndicatorSpinner(() =>
+        setIndicators((prev) => ({ ...prev, [id]: { ...prev[id], params: nums } }))
+      );
     }
     setEditingInd(null);
   };
 
   const up = (ohlc?.changePct ?? 0) >= 0;
   const ohlcColor = up ? 'text-[#26a69a]' : 'text-[#ef5350]';
+
+  const dotColor =
+    healthState === 'down'
+      ? 'bg-[#ef5350]'
+      : healthState === 'auth_wait' || healthState === 'connecting'
+        ? 'bg-[#f59e0b]'
+        : !meta.marketOpen
+          ? 'bg-[#787b86]'
+          : 'bg-[#26a69a]';
+
+  const dotLabel =
+    healthState === 'down'
+      ? 'Disconnected from backend'
+      : healthState === 'auth_wait'
+        ? 'Reconnecting to Angel One'
+        : !meta.marketOpen
+          ? 'Market closed'
+          : 'Live';
 
   const visibleLegendIds = INDICATOR_LIST.filter(({ id }) => {
     if (!indicators[id].enabled) return false;
@@ -125,6 +208,21 @@ export default function App() {
   return (
     <div className="h-screen w-screen bg-[#0b0e11] text-[#d1d4dc] flex flex-col overflow-hidden">
       <TopTickerStrip onSelect={handleSelectSymbol} />
+
+      {(healthState === 'down' || healthState === 'auth_wait') && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="h-6 bg-[#1e222d] border-b border-[#2a2e39] px-3 flex items-center gap-2 text-[0.857rem] text-[#f59e0b] shrink-0"
+        >
+          <Loader2 size={12} className="animate-spin" />
+          <span>
+            {healthState === 'down'
+              ? 'Backend unreachable — reconnecting…'
+              : 'Reconnecting to Angel One…'}
+          </span>
+        </div>
+      )}
 
       <div className="flex-1 flex min-h-0">
         <DrawingToolbar
@@ -148,12 +246,21 @@ export default function App() {
           }}
           onZoomIn={() => chartPaneRef.current?.zoomIn()}
           onRemoveAll={() => chartPaneRef.current?.removeAll()}
+          saveStatus={saveStatus}
+          onRetrySave={() => chartPaneRef.current?.retrySave()}
         />
 
         <div className="flex-1 flex flex-col min-w-0 min-h-0">
-          {/* Chart Header (15px / 1.0714rem) */}
+          {/* Chart Header (fixed height 2.6rem, 15px text) */}
           <header className="h-[2.6rem] bg-[#131722] border-b border-[#1e222d] px-[0.75rem] flex items-center justify-between gap-[0.75rem] text-[1.0714rem] shrink-0">
             <div className="flex items-center gap-[0.5rem] min-w-0">
+              <Tooltip
+                side="bottom"
+                label={`${dotLabel}${meta.lastUpdatedAt ? ` · Last updated ${formatTimeIst(meta.lastUpdatedAt)}` : ''}`}
+              >
+                <span className={`inline-block w-2 h-2 rounded-full shrink-0 ${dotColor}`} />
+              </Tooltip>
+
               <SymbolSearch current={symbol} onSelect={handleSelectSymbol} />
               <span className="text-[#787b86]">·</span>
               <span className="text-[#787b86]">{timeframe}</span>
@@ -168,7 +275,7 @@ export default function App() {
                     key={tf}
                     type="button"
                     onClick={() => setTimeframe(tf)}
-                    className={`px-[0.5rem] py-[0.15rem] text-[0.9286rem] rounded-xs transition-colors cursor-pointer ${
+                    className={`px-[0.5rem] py-[0.15rem] text-[0.9286rem] rounded-xs transition-colors cursor-pointer active:scale-95 focus-visible:outline-1 focus-visible:outline-[#2962ff] ${
                       timeframe === tf ? 'bg-[#1e222d] text-[#d1d4dc]' : 'text-[#787b86] hover:text-[#d1d4dc]'
                     }`}
                   >
@@ -184,9 +291,13 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setIndicatorsOpen((v) => !v)}
-                  className="flex items-center gap-[0.35rem] px-[0.5rem] py-[0.15rem] text-[0.9286rem] text-[#787b86] hover:text-[#d1d4dc] hover:bg-[#1e222d] rounded-xs transition-colors cursor-pointer"
+                  className="flex items-center gap-[0.35rem] px-[0.5rem] py-[0.15rem] text-[0.9286rem] text-[#787b86] hover:text-[#d1d4dc] hover:bg-[#1e222d] active:scale-95 rounded-xs transition-colors cursor-pointer focus-visible:outline-1 focus-visible:outline-[#2962ff]"
                 >
-                  <SlidersHorizontal size={14} strokeWidth={1.5} />
+                  {indBusy ? (
+                    <Loader2 size={14} className="animate-spin text-[#2962ff]" />
+                  ) : (
+                    <SlidersHorizontal size={14} strokeWidth={1.5} />
+                  )}
                   <span>Indicators</span>
                 </button>
                 {indicatorsOpen && (
@@ -210,13 +321,19 @@ export default function App() {
               </div>
 
               {!meta.marketOpen && (
-                <span className="ml-[0.5rem] px-[0.45rem] py-[0.1rem] text-[0.857rem] border border-[#1e222d] text-[#787b86]">
+                <span className="ml-[0.35rem] px-[0.45rem] py-[0.1rem] text-[0.857rem] border border-[#1e222d] text-[#787b86] whitespace-nowrap">
                   Market closed
                 </span>
               )}
 
+              {meta.lastUpdatedAt && (
+                <span className="hidden xl:inline text-[0.785rem] font-mono text-[#787b86] whitespace-nowrap">
+                  Last updated {formatTimeIst(meta.lastUpdatedAt)}
+                </span>
+              )}
+
               {ohlc && (
-                <div className="hidden lg:flex items-center gap-[0.7rem] ml-[0.75rem] text-[0.9286rem] font-mono tabular-nums">
+                <div className="hidden lg:flex items-center gap-[0.7rem] ml-[0.5rem] text-[0.9286rem] font-mono tabular-nums">
                   <span className="text-[#787b86]">
                     O <span className={ohlcColor}>{ohlc.open.toFixed(2)}</span>
                   </span>
@@ -237,13 +354,15 @@ export default function App() {
               )}
             </div>
 
-            <button
-              type="button"
-              title="Edit layout"
-              className="w-[2rem] h-[2rem] flex items-center justify-center text-[#787b86] hover:text-[#d1d4dc] hover:bg-[#1e222d] rounded-xs transition-colors cursor-pointer"
-            >
-              <Pencil size={18} strokeWidth={1.5} />
-            </button>
+            <Tooltip label="Edit layout" side="bottom">
+              <button
+                type="button"
+                aria-label="Edit layout"
+                className="w-[2rem] h-[2rem] flex items-center justify-center text-[#787b86] hover:text-[#d1d4dc] hover:bg-[#1e222d] active:scale-95 rounded-xs transition-colors cursor-pointer focus-visible:outline-1 focus-visible:outline-[#2962ff]"
+              >
+                <Pencil size={18} strokeWidth={1.5} />
+              </button>
+            </Tooltip>
           </header>
 
           {/* Chart Canvas + Indicator Legend */}
@@ -255,10 +374,12 @@ export default function App() {
               magnet={magnet}
               stayInMode={stayInMode}
               indicators={indicators}
+              bootStatus={bootStatus}
               onToolChange={setActiveTool}
               onOhlcChange={handleOhlcChange}
               onMetaChange={handleMetaChange}
-              onError={handleError}
+              onSaveStatusChange={setSaveStatus}
+              onToast={addToast}
             />
 
             <div className="absolute top-[0.5rem] left-[0.75rem] z-10 pointer-events-auto text-[0.857rem] font-mono tabular-nums select-none">
@@ -363,12 +484,6 @@ export default function App() {
                 </div>
               )}
             </div>
-
-            {errorMsg && (
-              <div className="absolute top-[0.5rem] right-[5rem] z-20 bg-[#131722] border border-[#ef5350] px-[0.75rem] py-[0.3rem] text-[0.9286rem] text-[#ef5350]">
-                {errorMsg}
-              </div>
-            )}
           </div>
 
           <BottomBar
@@ -392,6 +507,8 @@ export default function App() {
 
         <RightSidebar />
       </div>
+
+      <ToastStack items={toasts} onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))} />
     </div>
   );
 }

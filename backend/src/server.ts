@@ -37,13 +37,16 @@ export function createApp(auth: AngelAuth, instruments: InstrumentMaster, candle
       const interval = String(req.query.interval ?? 'ONE_HOUR').trim().toUpperCase();
       const toMs = req.query.to ? Number(req.query.to) : Date.now();
       const fromMs = req.query.from ? Number(req.query.from) : toMs - 60 * 24 * 60 * 60 * 1000;
+      const cacheOnly = req.query.cacheOnly === '1';
 
       if (!token) {
         res.status(400).json({ error: 'token is required' });
         return;
       }
 
-      const rows = await candles.getCandles({ token, exchange, interval, fromMs, toMs });
+      const rows = cacheOnly
+        ? candles.getCachedOnly({ token, exchange, interval, fromMs, toMs })
+        : await candles.getCandles({ token, exchange, interval, fromMs, toMs });
       const allZeroVol = rows.length > 0 && rows.every((r) => r.volume === 0);
       let finalRows = rows;
       let hasVolume = !allZeroVol;
@@ -53,13 +56,9 @@ export function createApp(auth: AngelAuth, instruments: InstrumentMaster, candle
         await instruments.ensureLoaded();
         const fut = instruments.resolveNearestFuture(token);
         if (fut) {
-          const futRows = await candles.getCandles({
-            token: fut.token,
-            exchange: fut.exchange,
-            interval,
-            fromMs,
-            toMs,
-          });
+          const futRows = cacheOnly
+            ? candles.getCachedOnly({ token: fut.token, exchange: fut.exchange, interval, fromMs, toMs })
+            : await candles.getCandles({ token: fut.token, exchange: fut.exchange, interval, fromMs, toMs });
           const volMap = new Map(futRows.map((r) => [r.timestamp, r.volume]));
           finalRows = rows.map((r) => ({ ...r, volume: volMap.get(r.timestamp) ?? 0 }));
           hasVolume = finalRows.some((r) => r.volume > 0);
