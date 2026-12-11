@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/main.tsx","./src/types.ts","./src/chart/customoverlays.ts","./src/chart/normalizecandles.ts","./src/components/bottombar.tsx","./src/components/chartpane.tsx","./src/components/drawingtoolbar.tsx","./src/components/rightsidebar.tsx","./src/components/symbolsearch.tsx","./src/components/toptickerstrip.tsx"],"version":"5.9.3"}
