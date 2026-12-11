@@ -120,7 +120,7 @@ export class CandleService {
     if (!maxDays) throw new Error(`Unsupported interval: ${interval}`);
 
     const cappedTo = Math.min(toMs, Date.now());
-    const cached = normalizeCandles(getCachedCandles(this.db, token, exchange, interval, fromMs, cappedTo), exchange);
+    const cached = normalizeCandles(getCachedCandles(this.db, token, exchange, interval, fromMs, cappedTo), exchange, Date.now(), interval);
     if (!this.auth.getHealth().loggedIn) {
       return cached;
     }
@@ -144,9 +144,9 @@ export class CandleService {
       );
       merged.push(...rows);
     }
-    const normalized = normalizeCandles(merged, exchange);
+    const normalized = normalizeCandles(merged, exchange, Date.now(), interval);
     saveCandles(this.db, token, exchange, interval, normalized);
 
-    return normalizeCandles(getCachedCandles(this.db, token, exchange, interval, fromMs, cappedTo), exchange);
+    return normalizeCandles(getCachedCandles(this.db, token, exchange, interval, fromMs, cappedTo), exchange, Date.now(), interval);
   }
 }

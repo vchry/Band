@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
@@ -34,7 +35,61 @@ export function openDb(dbPath = path.resolve(process.cwd(), 'data', 'band.db')):
       updated_at INTEGER NOT NULL
     );
   `);
+  migrateDrawingsToPerSymbol(db);
   return db;
+}
+
+function migrateDrawingsToPerSymbol(db: Database.Database): void {
+  const legacyRows = db
+    .prepare("SELECT key, data FROM drawings WHERE key LIKE '%:%:%'")
+    .all() as Array<{ key: string; data: string }>;
+  if (legacyRows.length === 0) return;
+
+  const tx = db.transaction(() => {
+    const bySymbol = new Map<string, Map<string, Record<string, unknown>>>();
+
+    const loadExisting = (symbolKey: string) => {
+      let map = bySymbol.get(symbolKey);
+      if (map) return map;
+      map = new Map();
+      const existing = getDrawings(db, symbolKey) as Array<Record<string, unknown>>;
+      for (const item of existing) {
+        const id = typeof item.id === 'string' && item.id ? item.id : crypto.randomUUID();
+        map.set(id, { ...item, id });
+      }
+      bySymbol.set(symbolKey, map);
+      return map;
+    };
+
+    for (const row of legacyRows) {
+      const parts = row.key.split(':');
+      if (parts.length < 3) continue;
+      const symbolKey = `${parts[0]}:${parts[1]}`;
+      const tf = parts.slice(2).join(':');
+      const map = loadExisting(symbolKey);
+      try {
+        const parsed = JSON.parse(row.data);
+        if (Array.isArray(parsed)) {
+          for (const raw of parsed) {
+            if (!raw || typeof raw !== 'object') continue;
+            const item = raw as Record<string, unknown>;
+            const id = typeof item.id === 'string' && item.id ? item.id : crypto.randomUUID();
+            if (!map.has(id)) {
+              map.set(id, { ...item, id, createdOnTimeframe: item.createdOnTimeframe ?? tf });
+            }
+          }
+        }
+      } catch {
+        // skip malformed legacy row
+      }
+    }
+
+    for (const [symbolKey, map] of bySymbol.entries()) {
+      saveDrawings(db, symbolKey, Array.from(map.values()));
+    }
+    db.prepare("DELETE FROM drawings WHERE key LIKE '%:%:%'").run();
+  });
+  tx();
 }
 
 export function getCachedCandles(
